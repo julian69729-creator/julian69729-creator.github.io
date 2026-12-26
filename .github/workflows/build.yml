@@ -151,3 +151,40 @@ jobs:
       - name: Clean up the key
         if: always()
         run: rm -f "$RUNNER_TEMP/android.keystore"
+
+  # Sends the finished app to Meta's private ALPHA channel. Skipped until the two META secrets are added.
+  send-to-meta:
+    if: github.event_name == 'workflow_dispatch'
+    needs: quest-app
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      META_APP_ID: ${{ secrets.META_APP_ID }}
+      META_APP_SECRET: ${{ secrets.META_APP_SECRET }}
+    steps:
+      - name: Check the Meta secrets
+        id: check
+        run: |
+          ID=$(printf '%s' "$META_APP_ID" | tr -d ' \r\n')
+          if [ -z "$ID" ] || [ -z "$META_APP_SECRET" ]; then
+            echo "::notice::The app is built, but was not sent to Meta. Add the secrets META_APP_ID and META_APP_SECRET to send it."
+            echo "go=no" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          case "$ID" in *[!0-9]*) echo "::error::META_APP_ID should be only numbers. Copy App ID from Development, API on Meta's page"; exit 1;; esac
+          echo "go=yes" >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.go == 'yes'
+        uses: actions/download-artifact@v7
+        with:
+          name: cheese-corps-apk
+      - name: Send the app to the ALPHA channel
+        if: steps.check.outputs.go == 'yes'
+        run: |
+          set -e
+          test -s cheese-corps.apk
+          curl -fsSL --retry 3 -o ovr-platform-util "https://www.oculus.com/download_app/?id=5159709737372459&access_token=OC%7C5159709737372459%7C"
+          if ! file ovr-platform-util | grep -q ELF; then echo "::error::Meta's upload tool could not be downloaded. Run this again later"; file ovr-platform-util; exit 1; fi
+          chmod +x ovr-platform-util
+          ID=$(printf '%s' "$META_APP_ID" | tr -d ' \r\n'); KEY=$(printf '%s' "$META_APP_SECRET" | tr -d ' \r\n')
+          echo "::add-mask::$KEY"
+          ./ovr-platform-util upload-quest-build --app-id "$ID" --app-secret "$KEY" --apk cheese-corps.apk --channel ALPHA --age-group TEENS_AND_ADULTS --notes "Cheese Corps test build $GITHUB_RUN_NUMBER" --disable-progress-bar
