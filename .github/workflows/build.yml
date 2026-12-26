@@ -27,12 +27,22 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - name: Unpack the game
         run: |
           set -e
-          if [ ! -f cheese-corps-site.zip ]; then echo "::error::Upload cheese-corps-site.zip to this repository first"; exit 1; fi
+          # use the zip that was uploaded last, even if the phone named it "cheese-corps-site (1).zip"
+          ZIP=""; BEST=0
+          for f in cheese-corps-site*.zip; do
+            [ -f "$f" ] || continue
+            T=$(git log -1 --format=%ct -- "$f")
+            if [ "${T:-0}" -ge "$BEST" ]; then BEST="${T:-0}"; ZIP="$f"; fi
+          done
+          if [ -z "$ZIP" ]; then echo "::error::Upload cheese-corps-site.zip to this repository first"; exit 1; fi
+          echo "Using: $ZIP"
           mkdir -p _site/.well-known
-          unzip -o -q cheese-corps-site.zip -d _site
+          unzip -o -q "$ZIP" -d _site
           test -f _site/index.html
           printf '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"%s","sha256_cert_fingerprints":["%s"]}}]\n' "$PACKAGE_ID" "$FINGERPRINT" > _site/.well-known/assetlinks.json
           touch _site/.nojekyll
