@@ -1,0 +1,143 @@
+name: Cheese Corps
+
+# Runs by itself when you upload a new game zip. Press "Run workflow" to also build the Quest app.
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: cheese-corps
+  cancel-in-progress: false
+
+env:
+  PACKAGE_ID: com.cheesecorps.game
+  FINGERPRINT: "D1:74:83:77:D3:5A:4D:91:37:5D:C7:01:F4:09:B5:78:BA:BA:C3:71:20:7F:F6:98:2F:18:EC:9D:4C:3B:C6:47"
+
+jobs:
+  website:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Unpack the game
+        run: |
+          set -e
+          if [ ! -f cheese-corps-site.zip ]; then echo "::error::Upload cheese-corps-site.zip to this repository first"; exit 1; fi
+          mkdir -p _site/.well-known
+          unzip -o -q cheese-corps-site.zip -d _site
+          test -f _site/index.html
+          printf '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"%s","sha256_cert_fingerprints":["%s"]}}]\n' "$PACKAGE_ID" "$FINGERPRINT" > _site/.well-known/assetlinks.json
+          touch _site/.nojekyll
+          cat _site/.well-known/assetlinks.json
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+          include-hidden-files: true
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
+  quest-app:
+    if: github.event_name == 'workflow_dispatch'
+    needs: website
+    runs-on: ubuntu-24.04
+    env:
+      BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+      BUBBLEWRAP_KEY_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+      SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+    steps:
+      - name: Check the name, the website and the key
+        run: |
+          set -e
+          HOST=$(echo "${GITHUB_REPOSITORY_OWNER}.github.io" | tr 'A-Z' 'a-z')
+          REPO=$(echo "${GITHUB_REPOSITORY#*/}" | tr 'A-Z' 'a-z')
+          if [ "$REPO" != "$HOST" ]; then echo "::error::This repository must be named $HOST"; exit 1; fi
+          if [ -z "$SIGNING_KEY" ] || [ -z "$BUBBLEWRAP_KEY_PASSWORD" ]; then echo "::error::Add the two secrets SIGNING_KEY and SIGNING_PASSWORD first"; exit 1; fi
+          echo "HOST=$HOST" >> "$GITHUB_ENV"
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS "https://$HOST/.well-known/assetlinks.json" 2>/dev/null | grep -q "$FINGERPRINT" && curl -fsSo /dev/null "https://$HOST/icon-512.png"; then ok=1; break; fi
+            echo "Waiting for the website to come online ($i)"; sleep 10
+          done
+          if [ "$ok" != 1 ]; then echo "::error::https://$HOST is not online yet. Wait a few minutes and run this again"; exit 1; fi
+      - name: Get the build tools ready
+        run: |
+          set -e
+          JDK="$JAVA_HOME_17_X64"
+          grep -q 'JAVA_VERSION="17' "$JDK/release"
+          SDK="$ANDROID_HOME"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          [ -d "$SDK/build-tools/34.0.0" ] || "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;34.0.0" > /dev/null
+          [ -e "$SDK/tools" ] || sudo ln -s "$SDK/cmdline-tools/latest" "$SDK/tools"
+          mkdir -p ~/.bubblewrap app
+          printf '{"jdkPath":"%s","androidSdkPath":"%s"}\n' "$JDK" "$SDK" > ~/.bubblewrap/config.json
+          npm install --global @meta-quest/bubblewrap-cli@1.24.1
+      - name: Write the app settings
+        working-directory: app
+        run: |
+          set -e
+          printf '%s' "$SIGNING_KEY" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/android.keystore"
+          HAVE=$("$JAVA_HOME_17_X64/bin/keytool" -list -v -keystore "$RUNNER_TEMP/android.keystore" -alias android -storepass:env BUBBLEWRAP_KEYSTORE_PASSWORD | sed -n 's/.*SHA256: //p' | head -1)
+          if [ "$HAVE" != "$FINGERPRINT" ]; then echo "::error::The signing key or password was not copied correctly"; exit 1; fi
+          cat > twa-manifest.json <<JSON
+          {
+            "packageId": "$PACKAGE_ID",
+            "host": "$HOST",
+            "name": "Cheese Corps",
+            "launcherName": "Cheese Corps",
+            "display": "standalone",
+            "orientation": "landscape",
+            "themeColor": "#17110C",
+            "themeColorDark": "#17110C",
+            "navigationColor": "#17110C",
+            "navigationColorDark": "#17110C",
+            "navigationDividerColor": "#17110C",
+            "navigationDividerColorDark": "#17110C",
+            "backgroundColor": "#17110C",
+            "enableNotifications": false,
+            "enableSiteSettingsShortcut": false,
+            "startUrl": "/?app=1",
+            "iconUrl": "https://$HOST/icon-512.png",
+            "maskableIconUrl": "https://$HOST/icon-512.png",
+            "webManifestUrl": "https://$HOST/manifest.webmanifest",
+            "fullScopeUrl": "https://$HOST/",
+            "splashScreenFadeOutDuration": 300,
+            "signingKey": {"path": "$RUNNER_TEMP/android.keystore", "alias": "android"},
+            "appVersion": "1.0.$GITHUB_RUN_NUMBER",
+            "appVersionCode": $GITHUB_RUN_NUMBER,
+            "shortcuts": [],
+            "features": {},
+            "fallbackType": "customtabs",
+            "minSdkVersion": 29,
+            "isChromeOSOnly": false,
+            "isMetaQuest": true,
+            "horizonOSAppMode": "immersive",
+            "enableMicrophone": true,
+            "fingerprints": [{"name": "app", "value": "$FINGERPRINT"}]
+          }
+          JSON
+          python3 -m json.tool twa-manifest.json > /dev/null
+      - name: Build the app
+        working-directory: app
+        run: |
+          set -e
+          bubblewrap update --skipVersionUpgrade < /dev/null
+          bubblewrap build --skipPwaValidation < /dev/null
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify app-release-signed.apk
+          mv app-release-signed.apk ../cheese-corps.apk
+          ls -la ../cheese-corps.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cheese-corps-apk
+          path: cheese-corps.apk
+          if-no-files-found: error
+      - name: Clean up the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/android.keystore"
